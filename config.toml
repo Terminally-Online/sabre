@@ -269,6 +269,11 @@ clean = false
 # nearly every lookup, and against a colocated node answering in a fraction of a
 # millisecond a lookup that reaches the disk costs more than the call it saves.
 block_cache_bytes = 536870912
+# The most the cache may hold on disk, in bytes. Data past a chain's reorg depth
+# never changes and so never expires, which means this ceiling is the only thing
+# that stops the cache growing. When it is reached, the older half is dropped,
+# keeping any entry that was read from it in the meantime.
+max_disk_bytes = 68719476736
 # The maximum number of entries in the cache. This is the maximum number of
 # entries that sabre will keep in memory. If the cache exceeds this limit,
 # sabre will evict the least recently used entries. You can change this to any

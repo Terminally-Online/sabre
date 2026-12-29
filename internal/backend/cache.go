@@ -30,6 +30,9 @@ type CacheConfig struct {
 	// any size reads from disk on nearly every lookup.
 	BlockCacheBytes int64 `toml:"block_cache_bytes"`
 
+	// MaxDiskBytes is the most the on-disk tier may hold; see diskTier.
+	MaxDiskBytes int64 `toml:"max_disk_bytes"`
+
 	// Chains holds the settings that belong to one chain, keyed by the same
 	// chain name the backends are configured under. A reorg depth counted in
 	// blocks is a wall-clock window that differs with each chain's block time,
@@ -59,7 +62,7 @@ func (c CacheConfig) ReorgDepth(chainID string) uint64 {
 // Store provides persistent caching with TTL support and block hash validation.
 type Store struct {
 	cfg          CacheConfig
-	db           *pebble.DB
+	disk         *diskTier
 	mem          *lru.Cache[string, entry]
 	sf           singleflight.Group
 	mu           sync.RWMutex
@@ -79,8 +82,8 @@ func (s *Store) Close() error {
 	if s.reorgChecker != nil {
 		s.reorgChecker.Stop()
 	}
-	if s.db != nil {
-		return s.db.Close()
+	if s.disk != nil {
+		return s.disk.close()
 	}
 	return nil
 }
@@ -208,25 +211,22 @@ func (s *Store) Get(key string) ([]byte, bool) {
 		s.mem.Remove(key)
 	}
 
-	if s.db == nil {
+	if s.disk == nil {
 		return nil, false
 	}
-	val, closer, err := s.db.Get([]byte(key))
-	if err != nil {
+	e, aging, ok := s.disk.get(key)
+	if !ok || e.Expiry < now {
 		return nil, false
 	}
-	defer func() { _ = closer.Close() }()
-
-	var e entry
-	if json.Unmarshal(val, &e) == nil && e.Expiry >= now {
-		if s.IsBlockHashValid(e.ChainID, e.BlockHash, e.BlockNum) {
-			s.mem.Add(key, e)
-			return e.Body, true
-		}
-		_ = s.db.Delete([]byte(key), pebble.NoSync)
+	if !s.IsBlockHashValid(e.ChainID, e.BlockHash, e.BlockNum) {
+		s.disk.delete(key)
+		return nil, false
 	}
-
-	return nil, false
+	if aging {
+		s.disk.put(key, e)
+	}
+	s.mem.Add(key, e)
+	return e.Body, true
 }
 
 // Put stores a value in the cache with the specified TTL and chain ID.
@@ -235,7 +235,7 @@ func (s *Store) Get(key string) ([]byte, bool) {
 // ResponseBlock). When the caller's block is past the chain's reorg depth behind
 // the chain tip, the entry is immutable and stored with an effectively
 // infinite expiry — no point re-fetching historical data that cannot
-// change. Callers that don't have block info (non-block-scoped methods)
+// change; it leaves the disk only when its generation does. Callers that don't have block info (non-block-scoped methods)
 // pass 0/"" and get the traditional tip-based reorg tracking.
 func (s *Store) Put(key string, body []byte, ttl time.Duration, chainID string, callBlockNum uint64, callBlockHash string) {
 	if !s.cfg.Enabled || ttl <= 0 {
@@ -276,11 +276,8 @@ func (s *Store) Put(key string, body []byte, ttl time.Duration, chainID string, 
 	// their volume provokes. Writing them to disk grows the table count that
 	// every later lookup has to filter against, so the durable tier is reserved
 	// for entries whose lifetime can justify it and the rest stay in memory.
-	if s.db != nil && !e.shortLived(s.cfg) {
-		buf, _ := json.Marshal(e)
-		// NoSync: the cache is regenerable, so we never pay an fsync on the
-		// request path.
-		_ = s.db.Set([]byte(key), buf, pebble.NoSync)
+	if s.disk != nil && !e.shortLived(s.cfg) {
+		s.disk.put(key, e)
 	}
 }
 
@@ -334,15 +331,19 @@ func Open(cfg CacheConfig) (*Store, error) {
 		cfg.BlockCacheBytes = 512 << 20
 	}
 
+	if cfg.MaxDiskBytes <= 0 {
+		cfg.MaxDiskBytes = defaultMaxDiskBytes
+	}
+
 	if !cfg.Enabled {
 		return &Store{cfg: cfg}, nil
 	}
-	db, err := pebble.Open(cfg.Path, pebbleOptions(cfg))
+	disk, err := openDiskTier(cfg)
 	if err != nil {
 		return nil, err
 	}
 	mem, _ := lru.New[string, entry](cfg.MemEntries)
-	return &Store{db: db, mem: mem, cfg: cfg}, nil
+	return &Store{disk: disk, mem: mem, cfg: cfg}, nil
 }
 
 // pebbleOptions configures the on-disk tier for a workload that is dominated by
@@ -356,9 +357,9 @@ func Open(cfg CacheConfig) (*Store, error) {
 // which inverts the point of caching. A bloom filter answers the same question
 // from memory, and a block cache sized past the default keeps the tables that
 // are read from going back to disk at all.
-func pebbleOptions(cfg CacheConfig) *pebble.Options {
+func pebbleOptions(cache *pebble.Cache) *pebble.Options {
 	opts := &pebble.Options{
-		Cache:        pebble.NewCache(cfg.BlockCacheBytes),
+		Cache:        cache,
 		MemTableSize: 64 << 20,
 	}
 	opts.Levels = make([]pebble.LevelOptions, 7)
@@ -688,9 +689,8 @@ func (s *Store) putNegative(chain string, target [20]byte, callData []byte) {
 	if s.mem != nil {
 		s.mem.Add(key, e)
 	}
-	if s.db != nil {
-		buf, _ := json.Marshal(e)
-		_ = s.db.Set([]byte(key), buf, pebble.NoSync)
+	if s.disk != nil {
+		s.disk.put(key, e)
 	}
 }
 
@@ -714,9 +714,8 @@ func (s *Store) PutImmortal(key string, body []byte, chainID string) {
 	if s.mem != nil {
 		s.mem.Add(key, e)
 	}
-	if s.db != nil {
-		buf, _ := json.Marshal(e)
-		_ = s.db.Set([]byte(key), buf, pebble.NoSync)
+	if s.disk != nil {
+		s.disk.put(key, e)
 	}
 }
 
